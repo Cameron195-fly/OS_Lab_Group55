@@ -595,5 +595,255 @@ void cpu_idle(void)
     }
 }
 
+//lab5 function2 2413541 init_main / user_main / kernel_execve / do_execve / load_icode
+// load_icode - 解析 ELF、建立新地址空间、装入各段和用户栈，并配好用户态 trapframe
+static int
+load_icode(unsigned char *binary, size_t size)
+{
+    if (current->mm != NULL)
+    {
+        panic("load_icode: current->mm must be empty.\n");
+    }
+
+    int ret = -E_NO_MEM;
+    struct mm_struct *mm;
+    struct Page *page;
+    struct elfhdr *elf = (struct elfhdr *)binary;
+    struct proghdr *ph = (struct proghdr *)(binary + elf->e_phoff);
+    uint32_t vm_flags, perm;
+
+    // 1) 建立新的 mm 和页表
+    if ((mm = mm_create()) == NULL)
+    {
+        goto bad_mm;
+    }
+    if (setup_pgdir(mm) != 0)
+    {
+        goto bad_pgdir_cleanup_mm;
+    }
+
+    // 2) 校验 ELF 头
+    if (elf->e_magic != ELF_MAGIC)
+    {
+        ret = -E_INVAL_ELF;
+        goto bad_elf_cleanup_pgdir;
+    }
+
+    // 3) 逐个 PT_LOAD 段建 vma，并逐页装入内容
+    for (int i = 0; i < elf->e_phnum; i++, ph++)
+    {
+        if (ph->p_type != ELF_PT_LOAD)
+        {
+            continue;
+        }
+        if (ph->p_filesz > ph->p_memsz)
+        {
+            ret = -E_INVAL_ELF;
+            goto bad_cleanup_mmap;
+        }
+        if (ph->p_filesz == 0)
+        {
+            continue;
+        }
+
+        vm_flags = 0;
+        perm = PTE_U | PTE_V;
+        if (ph->p_flags & ELF_PF_X)
+        {
+            vm_flags |= VM_EXEC;
+            perm |= PTE_X;
+        }
+        if (ph->p_flags & ELF_PF_W)
+        {
+            vm_flags |= VM_WRITE;
+            perm |= PTE_W;
+        }
+        if (ph->p_flags & ELF_PF_R)
+        {
+            vm_flags |= VM_READ;
+            perm |= PTE_R;
+        }
+
+        if ((ret = mm_map(mm, ph->p_va, ph->p_memsz, vm_flags, NULL)) != 0)
+        {
+            goto bad_cleanup_mmap;
+        }
+
+        // 逐页分配：文件内容拷进来，filesz 之后的部分保持 0（bss）
+        uintptr_t start = ph->p_va;
+        uintptr_t file_end = start + ph->p_filesz;
+        uintptr_t seg_end = start + ph->p_memsz;
+
+        for (uintptr_t va = ROUNDDOWN(start, PGSIZE); va < ROUNDUP(seg_end, PGSIZE); va += PGSIZE)
+        {
+            if ((page = pgdir_alloc_page(mm->pgdir, va, perm)) == NULL)
+            {
+                ret = -E_NO_MEM;
+                goto bad_cleanup_mmap;
+            }
+
+            uintptr_t kva = (uintptr_t)page2kva(page);
+            memset((void *)kva, 0, PGSIZE);
+
+            uintptr_t copy_start = (va > start) ? va : start;
+            uintptr_t copy_end = (file_end < va + PGSIZE) ? file_end : (va + PGSIZE);
+            if (copy_start < copy_end)
+            {
+                memcpy((void *)(kva + (copy_start - va)),
+                       (void *)((uintptr_t)binary + ph->p_offset + (copy_start - start)),
+                       copy_end - copy_start);
+            }
+        }
+    }
+
+    // 4) 建立用户栈 vma 并分配物理页
+    vm_flags = VM_READ | VM_WRITE | VM_STACK;
+    if ((ret = mm_map(mm, USTACKTOP - USTACKSIZE, USTACKSIZE, vm_flags, NULL)) != 0)
+    {
+        goto bad_cleanup_mmap;
+    }
+    uintptr_t stack_va = USTACKTOP - USTACKSIZE;
+    for (int i = 0; i < USTACKPAGE; i++, stack_va += PGSIZE)
+    {
+        if ((page = pgdir_alloc_page(mm->pgdir, stack_va, PTE_U | PTE_R | PTE_W)) == NULL)
+        {
+            ret = -E_NO_MEM;
+            goto bad_cleanup_mmap;
+        }
+    }
+
+    // 5) 让当前进程改用新的地址空间
+    mm_count_inc(mm);
+    current->mm = mm;
+    current->pgdir = PADDR(mm->pgdir);
+    lsatp(current->pgdir);
+    flush_tlb();
+
+    // 6) 把当前进程的 trapframe 配成用户程序入口
+    struct trapframe *tf = current->tf;
+    memset(tf, 0, sizeof(struct trapframe));
+    tf->gpr.sp = USTACKTOP;
+    tf->epc = elf->e_entry;
+
+    uintptr_t status = read_csr(sstatus);
+    status &= ~SSTATUS_SPP; // sret 返回 U 态
+    status |= SSTATUS_SPIE; // 进用户态后开中断
+    status &= ~SSTATUS_SIE;
+    tf->status = status;
+
+    return 0;
+
+bad_cleanup_mmap:
+    exit_mmap(mm);
+bad_elf_cleanup_pgdir:
+    put_pgdir(mm);
+bad_pgdir_cleanup_mm:
+    mm_destroy(mm);
+bad_mm:
+    return ret;
+}
+
+// do_execve - 回收旧地址空间，装入新程序，并更新进程名
+int do_execve(const char *name, size_t len, unsigned char *binary, size_t size)
+{
+    struct mm_struct *mm = current->mm;
+    char kname[PROC_NAME_LEN + 1];
+    size_t name_len = (len > PROC_NAME_LEN) ? PROC_NAME_LEN : len;
+
+    // name 可能是用户态指针：先拷到内核缓冲，切完页表就回不到旧地址空间了
+    memset(kname, 0, sizeof(kname));
+    if (name != NULL && name_len > 0)
+    {
+        if (!copy_from_user(mm, kname, name, name_len, 0))
+        {
+            return -E_INVAL;
+        }
+    }
+
+    // 释放旧地址空间
+    if (mm != NULL)
+    {
+        lsatp(boot_pgdir_pa);
+        flush_tlb();
+        if (mm_count_dec(mm) == 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+        current->mm = NULL;
+    }
+
+    if (load_icode(binary, size) != 0)
+    {
+        do_exit(-E_KILLED);
+    }
+
+    set_proc_name(current, kname);
+    return 0;
+}
+
+// kernel_execve - 把 load_icode 配好的 trapframe 交给通用返回路径，切进用户态
+static int
+kernel_execve(const char *name, unsigned char *binary, size_t size)
+{
+    int ret = do_execve(name, strlen(name), binary, size);
+    if (ret != 0)
+    {
+        return ret;
+    }
+
+    // 只调 do_execve 还停在内核态：把 sp 指到 trapframe 再跳到 __trapret，
+    // RESTORE_ALL 恢复后由 sret 进入用户态
+    struct trapframe *tf = current->tf;
+    asm volatile(
+        "mv sp, %0\n"
+        "j __trapret\n"
+        :
+        : "r"(tf)
+        : "memory");
+
+    return 0; // 不会走到这里
+}
+
+// user_main - 选一个用户程序，把自己从内核线程 exec 成用户进程
+static int
+user_main(void *arg)
+{
+#ifdef TEST
+    KERNEL_EXECVE2(TEST, TESTSTART, TESTSIZE);
+#else
+    KERNEL_EXECVE(exit);
+#endif
+    panic("user_main execve failed.\n");
+}
+
+// init_main - 创建 user_main 并回收所有用户进程，等全部退出后收尾
+static int
+init_main(void *arg)
+{
+    size_t nr_free_pages_store = nr_free_pages();
+    size_t kernel_allocated_store = kallocated();
+
+    int pid = kernel_thread(user_main, NULL, 0);
+    if (pid <= 0)
+    {
+        panic("create user_main failed.\n");
+    }
+
+    // 一直等到没有子进程可回收
+    while (do_wait(0, NULL) == 0)
+    {
+        schedule();
+    }
+
+    cprintf("all user-mode processes have quit.\n");
+    assert(nr_free_pages_store == nr_free_pages());
+    assert(kernel_allocated_store == kallocated());
+    cprintf("init check memory pass.\n");
+    return 0;
+}
+
+
 
 
