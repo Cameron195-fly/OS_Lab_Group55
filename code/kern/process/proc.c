@@ -83,8 +83,22 @@ void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
 //lab4 请补充你在lab4中的代码
-
-//lab5 function2 YOUR CODE update alloc_proc
+// 2413541 赖鸿毅  lab4: alloc_proc —— 分配并初始化进程控制块
+//lab5 function2 2413541 update alloc_proc
+static struct proc_struct *
+alloc_proc(void)
+{
+    struct proc_struct *proc = kmalloc(sizeof(struct proc_struct));
+    if (proc != NULL)
+    {
+        memset(proc, 0, sizeof(struct proc_struct));
+        proc->state = PROC_UNINIT;
+        proc->pid = -1;
+        // pgdir 存的是页表物理地址，proc_run 里直接用来写 satp
+        proc->pgdir = boot_pgdir_pa;
+    }
+    return proc;
+}
 
 
 // set_proc_name - set the name of proc
@@ -228,7 +242,23 @@ find_proc(int pid)
     return NULL;
 }
 
-//lab5 function2 YOUR CODE update kernel_thread
+//lab5 function2 2413541 update kernel_thread
+// kernel_thread - 造一个 trapframe，让新进程从 kernel_thread_entry 开始跑
+int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
+{
+    struct trapframe tf;
+    memset(&tf, 0, sizeof(struct trapframe));
+
+    // kernel_thread_entry 是 "move a0, s1; jalr s0"，所以 fn 放 s0、arg 放 s1
+    tf.gpr.s0 = (uintptr_t)fn;
+    tf.gpr.s1 = (uintptr_t)arg;
+    tf.epc = (uintptr_t)kernel_thread_entry;
+
+    // 返回到 S 态并开中断；内核线程不涉及用户页表，带上 CLONE_VM
+    tf.status = (read_csr(sstatus) | SSTATUS_SPP | SSTATUS_SPIE) & ~SSTATUS_SIE;
+
+    return do_fork(clone_flags | CLONE_VM, 0, &tf);
+}
 
 
 // setup_kstack - alloc pages with size KSTACKPAGE as process kernel stack
@@ -278,13 +308,123 @@ put_pgdir(struct mm_struct *mm)
 
 
 
-//lab5 function2 YOUR CODE
+//lab5 function2 2413541 copy_thread —— 在子进程内核栈顶放好 trapframe，并配置首次切换上下文
+static void
+copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
+{
+    // trapframe 放在新进程内核栈的最高处
+    proc->tf = (struct trapframe *)(proc->kstack + KSTACKSIZE) - 1;
+    *(proc->tf) = *tf;
 
+    // 子进程从 fork 返回 0
+    proc->tf->gpr.a0 = 0;
+    // 用户 fork 用传进来的用户栈指针；内核线程（esp == 0）用栈顶 trapframe
+    proc->tf->gpr.sp = (esp == 0) ? (uintptr_t)proc->tf : esp;
+
+    proc->context.ra = (uintptr_t)forkret;
+    proc->context.sp = (uintptr_t)(proc->tf);
+}
 
 //lab5 function3 YOUR CODE
 
 
-//lab5 function4 YOUR CODE
+//lab5 function4 2413541 do_exit / do_yield / do_kill
+// do_exit - 释放用户地址空间，变成僵尸，唤醒父进程后让出 CPU
+int do_exit(int error_code)
+{
+    if (current == idleproc)
+    {
+        panic("idleproc exit.\n");
+    }
+    if (current == initproc)
+    {
+        panic("initproc exit.\n");
+    }
+
+    struct mm_struct *mm = current->mm;
+    if (mm != NULL)
+    {
+        // 先切回内核页表，再释放用户页表
+        lsatp(boot_pgdir_pa);
+        flush_tlb();
+        if (mm_count_dec(mm) == 0)
+        {
+            exit_mmap(mm);
+            put_pgdir(mm);
+            mm_destroy(mm);
+        }
+        current->mm = NULL;
+    }
+
+    current->state = PROC_ZOMBIE;
+    current->exit_code = error_code;
+
+    bool intr_flag;
+    struct proc_struct *proc;
+    local_intr_save(intr_flag);
+    {
+        // 唤醒正在等我的父进程
+        proc = current->parent;
+        if (proc->wait_state == WT_CHILD)
+        {
+            wakeup_proc(proc);
+        }
+        // 我的子进程过继给 initproc，避免产生孤儿
+        while (current->cptr != NULL)
+        {
+            proc = current->cptr;
+            current->cptr = proc->optr;
+
+            proc->yptr = NULL;
+            if ((proc->optr = initproc->cptr) != NULL)
+            {
+                initproc->cptr->yptr = proc;
+            }
+            proc->parent = initproc;
+            initproc->cptr = proc;
+
+            if (proc->state == PROC_ZOMBIE)
+            {
+                if (initproc->wait_state == WT_CHILD)
+                {
+                    wakeup_proc(initproc);
+                }
+            }
+        }
+    }
+    local_intr_restore(intr_flag);
+
+    schedule();
+
+    panic("do_exit will not return!! %d.\n", current->pid);
+}
+
+// do_yield - 主动让出 CPU，等下一次调度
+int do_yield(void)
+{
+    current->need_resched = 1;
+    return 0;
+}
+
+// do_kill - 给目标进程置退出标志，它在返回用户态前会被 do_exit
+int do_kill(int pid)
+{
+    struct proc_struct *proc;
+    if ((proc = find_proc(pid)) != NULL)
+    {
+        if (!(proc->flags & PF_EXITING))
+        {
+            proc->flags |= PF_EXITING;
+            if (proc->wait_state & WT_INTERRUPTED)
+            {
+                wakeup_proc(proc);
+            }
+            return 0;
+        }
+        return -E_KILLED;
+    }
+    return -E_INVAL;
+}
 
 
 #define __KERNEL_EXECVE(name, binary, size) ({           \
@@ -308,7 +448,152 @@ put_pgdir(struct mm_struct *mm)
 #define KERNEL_EXECVE2(x, xstart, xsize) __KERNEL_EXECVE2(x, xstart, xsize)
 
 
-//lab5 function2 YOUR CODE
+//lab5 function2 2413541 do_wait / proc_init / proc_run / cpu_idle
+// init_main 属于功能模块二，稍后实现；这里先声明，proc_init 要用它创建 1 号内核线程
+static int init_main(void *arg);
+
+// do_wait - 等待子进程退出并回收僵尸进程
+int do_wait(int pid, int *code_store)
+{
+    struct mm_struct *mm = current->mm;
+    if (code_store != NULL)
+    {
+        if (!user_mem_check(mm, (uintptr_t)code_store, sizeof(int), 1))
+        {
+            return -E_INVAL;
+        }
+    }
+
+    struct proc_struct *proc;
+    bool intr_flag, haskid;
+repeat:
+    haskid = 0;
+    if (pid != 0)
+    {
+        proc = find_proc(pid);
+        if (proc != NULL && proc->parent == current)
+        {
+            haskid = 1;
+            if (proc->state == PROC_ZOMBIE)
+            {
+                goto found;
+            }
+        }
+    }
+    else
+    {
+        proc = current->cptr;
+        for (; proc != NULL; proc = proc->optr)
+        {
+            haskid = 1;
+            if (proc->state == PROC_ZOMBIE)
+            {
+                goto found;
+            }
+        }
+    }
+
+    if (haskid)
+    {
+        // 有子进程但还没退出：睡眠等它
+        current->state = PROC_SLEEPING;
+        current->wait_state = WT_CHILD;
+        schedule();
+        if (current->flags & PF_EXITING)
+        {
+            do_exit(-E_KILLED);
+        }
+        goto repeat;
+    }
+    return -E_BAD_PROC;
+
+found:
+    if (proc == idleproc || proc == initproc)
+    {
+        panic("wait idleproc or initproc.\n");
+    }
+    if (code_store != NULL)
+    {
+        *code_store = proc->exit_code;
+    }
+
+    local_intr_save(intr_flag);
+    {
+        unhash_proc(proc);
+        remove_links(proc);
+    }
+    local_intr_restore(intr_flag);
+
+    put_kstack(proc);
+    kfree(proc);
+    return 0;
+}
+
+// proc_init - 建 idleproc，再由它创建跑 init_main 的 initproc
+void proc_init(void)
+{
+    int i, pid;
+
+    list_init(&proc_list);
+    for (i = 0; i < HASH_LIST_SIZE; i++)
+    {
+        list_init(hash_list + i);
+    }
+
+    // 0 号进程：idleproc，沿用 boot stack，且不进 proc_list
+    if ((idleproc = alloc_proc()) == NULL)
+    {
+        panic("cannot alloc idleproc.\n");
+    }
+    idleproc->pid = 0;
+    idleproc->state = PROC_RUNNABLE;
+    idleproc->kstack = (uintptr_t)bootstack;
+    idleproc->need_resched = 1;
+    current = idleproc;
+    set_proc_name(idleproc, "idle");
+    nr_process++;
+
+    // 1 号进程：initproc，跑 init_main
+    pid = kernel_thread(init_main, "Hello world!!", 0);
+    if (pid <= 0)
+    {
+        panic("create init_main failed.\n");
+    }
+    initproc = find_proc(pid);
+    set_proc_name(initproc, "init");
+}
+
+// proc_run - 切到 proc：更新 current、切页表、再 switch_to 换上下文
+void proc_run(struct proc_struct *proc)
+{
+    if (proc != current)
+    {
+        bool intr_flag;
+        struct proc_struct *prev = current;
+
+        local_intr_save(intr_flag);
+        {
+            current = proc;
+            // proc->pgdir 是物理地址：Sv39 的 MODE 在 bit63..60，PPN 在 bit43..0
+            write_csr(satp, 0x8000000000000000 | (proc->pgdir >> RISCV_PGSHIFT));
+            flush_tlb();
+            switch_to(&(prev->context), &(proc->context));
+        }
+        local_intr_restore(intr_flag);
+    }
+}
+
+// cpu_idle - idleproc 的主循环，也是开机后第一个调度点
+void cpu_idle(void)
+{
+    while (1)
+    {
+        if (current->need_resched)
+        {
+            schedule();
+        }
+    }
+}
 
 
 
