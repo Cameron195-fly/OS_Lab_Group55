@@ -88,6 +88,69 @@ size_t nr_free_pages(void)
 }
 
 //lab2 请补充你在lab2中的代码
+// lab2: 2412386 唐港 —— 物理内存探测 + Page 描述符数组布局 + 空闲区交给 pmm_manager
+static void
+page_init(void)
+{
+    extern char end[];
+
+    uint64_t mem_base = get_memory_base();
+    uint64_t mem_size = get_memory_size();
+    if (mem_base == 0 || mem_size == 0)
+    {
+        panic("page_init: invalid physical memory info from DTB");
+    }
+
+    uint64_t mem_end = mem_base + mem_size;
+    uint64_t manageable_end = (uint64_t)KERNTOP - PHYSICAL_MEMORY_OFFSET;
+    if (mem_end > manageable_end)
+    {
+        mem_end = manageable_end;
+    }
+    if (mem_end <= mem_base)
+    {
+        panic("page_init: empty manageable physical memory range");
+    }
+
+    va_pa_offset = PHYSICAL_MEMORY_OFFSET;
+    npage = PPN(mem_end);
+    if (npage <= nbase)
+    {
+        panic("page_init: no manageable physical page");
+    }
+
+    // Page 描述符数组紧跟在 end 之后
+    pages = (struct Page *)ROUNDUP((uintptr_t)end, PGSIZE);
+    uintptr_t pages_end = (uintptr_t)pages + (npage - nbase) * sizeof(struct Page);
+    uintptr_t free_start_pa = ROUNDUP(PADDR(pages_end), PGSIZE);
+    uintptr_t free_end_pa = ROUNDDOWN((uintptr_t)mem_end, PGSIZE);
+
+    // 先全部标成保留页；init_memmap 内部会清标志（它断言 PageReserved）
+    struct Page *p = pages;
+    for (size_t i = 0; i < npage - nbase; i++, p++)
+    {
+        p->flags = 0;
+        p->property = 0;
+        set_page_ref(p, 0);
+        SetPageReserved(p);
+    }
+
+    cprintf("physical memory map:\n");
+    cprintf("  memory: [0x%016lx, 0x%016lx], npage = %lu\n",
+            (unsigned long)mem_base, (unsigned long)(mem_end - 1),
+            (unsigned long)npage);
+
+    // 只把描述符数组之后的完整页交给分配器
+    if (free_start_pa < free_end_pa)
+    {
+        init_memmap(pa2page(free_start_pa), (free_end_pa - free_start_pa) / PGSIZE);
+    }
+    else
+    {
+        cprintf("page_init: no complete free page after the page descriptor array\n");
+    }
+}
+
 
 // boot_map_segment - setup&enable the paging mechanism
 // parameters
@@ -322,6 +385,46 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 
 
 //lab4 请补充你在lab4中的代码
+// lab4: 2412386 唐港 —— page_insert / page_remove：建立与拆除线性地址到物理页的映射
+int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
+{
+    pte_t *ptep = get_pte(pgdir, la, 1);
+    if (ptep == NULL)
+    {
+        return -E_NO_MEM;
+    }
+
+    page_ref_inc(page);
+    if (*ptep & PTE_V)
+    {
+        struct Page *old_page = pte2page(*ptep);
+        if (old_page == page)
+        {
+            // 同一个物理页已映射在此，只需更新权限
+            page_ref_dec(page);
+        }
+        else
+        {
+            // 先拆掉旧映射，再装新映射
+            page_remove_pte(pgdir, la, ptep);
+        }
+    }
+
+    *ptep = pte_create(page2ppn(page), perm | PTE_V);
+    tlb_invalidate(pgdir, la);
+    return 0;
+}
+
+void page_remove(pde_t *pgdir, uintptr_t la)
+{
+    pte_t *ptep = get_pte(pgdir, la, 0);
+    if (ptep == NULL)
+    {
+        return;
+    }
+    page_remove_pte(pgdir, la, ptep);
+}
+
 
 
 // invalidate a TLB entry, but only if the page tables being
