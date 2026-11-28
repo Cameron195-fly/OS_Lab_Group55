@@ -740,10 +740,9 @@ load_icode(unsigned char *binary, size_t size)
             ret = -E_INVAL_ELF;
             goto bad_cleanup_mmap;
         }
-        if (ph->p_filesz == 0)
-        {
-            continue;
-        }
+        // 注意：纯 .bss 段的 p_filesz 就是 0（例如 testbss 的 .bss.bigarray，
+        // FileSiz=0 / MemSiz=0x400000），这里不能跳过，否则 memsz 范围内的页
+        // 既不会 mm_map 也不会分配，程序一访问就缺页被杀。
 
         vm_flags = 0;
         perm = PTE_U | PTE_V;
