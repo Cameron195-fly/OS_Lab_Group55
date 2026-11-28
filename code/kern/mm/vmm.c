@@ -202,8 +202,45 @@ out:
     return ret;
 }
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 YOUR CODE
+// 2412386 唐港 —— dup_mmap：复制父进程的 vma 链表，并逐区间复制页映射
+int dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    if (to == NULL || from == NULL)
+    {
+        return -E_INVAL;
+    }
+    if (list_empty(&(from->mmap_list)))
+    {
+        return 0;
+    }
 
+    int ret;
+    lock_mm(from);
+    list_entry_t *list = &(from->mmap_list), *le = list;
+    while ((le = list_next(le)) != list)
+    {
+        struct vma_struct *vma = le2vma(le, list_link);
+
+        // 先登记 vma，再复制该区间覆盖的页；顺序反过来会让页失去对应的 vma
+        ret = mm_map(to, vma->vm_start, vma->vm_end - vma->vm_start,
+                     vma->vm_flags, NULL);
+        if (ret != 0)
+        {
+            unlock_mm(from);
+            return ret;
+        }
+
+        ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, 0);
+        if (ret != 0)
+        {
+            unlock_mm(from);
+            return -E_NO_MEM;
+        }
+    }
+    unlock_mm(from);
+    return 0;
+}
 
 
 void exit_mmap(struct mm_struct *mm)

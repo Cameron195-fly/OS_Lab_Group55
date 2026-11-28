@@ -381,7 +381,45 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 }
 
 
-//lab5 function3 YOUR CODE 
+//lab5 function3 YOUR CODE
+// 2412386 唐港 —— copy_range：把父页表 [start, end) 的有效映射逐页复制到子页表
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    // B3 阶段 share 尚未启用：true/false 都按“复制”处理
+    (void)share;
+
+    for (; start < end; start += PGSIZE)
+    {
+        pte_t *ptep = get_pte(from, start, 0);
+        if (ptep == NULL || !(*ptep & PTE_V))
+        {
+            // 父进程这一页本来就没有映射，子进程对应项保持无效
+            continue;
+        }
+
+        // TODO(COW): share parent page read-only
+        struct Page *page = pte2page(*ptep);
+        struct Page *npage = alloc_page();
+        if (npage == NULL)
+        {
+            return -E_NO_MEM;
+        }
+        // 父页内容经“物理页 -> 内核虚拟地址”转换后逐字节拷贝
+        memcpy(page2kva(npage), page2kva(page), PGSIZE);
+
+        uint32_t perm = (uint32_t)(*ptep & (PTE_U | PTE_R | PTE_W | PTE_X));
+        if (page_insert(to, npage, start, perm) != 0)
+        {
+            // 该页尚未插入 to，释放刚分配的页避免泄漏
+            free_page(npage);
+            return -E_NO_MEM;
+        }
+    }
+    return 0;
+}
 
 
 //lab4 请补充你在lab4中的代码
