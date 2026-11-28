@@ -109,6 +109,21 @@ static inline void trap_dispatch(struct trapframe *tf)
     }
     else
     {
+        // COW 写保护缺页：在通用异常分发之前交给 do_pgfault。
+        // exception_handler 由 C 负责实现；这里是 COW 的桥接点，
+        // 之后可原样迁移进 exception_handler 的页错误分支。
+        if (current != NULL && !trap_in_kernel(tf) &&
+            (tf->cause == CAUSE_STORE_PAGE_FAULT || tf->cause == CAUSE_LOAD_PAGE_FAULT))
+        {
+            if (do_pgfault(current->mm, tf->cause, tf->tval) != 0)
+            {
+                print_trapframe(tf);
+                current->flags |= PF_EXITING;
+            }
+            // 返回 0 时什么都不做：epc 不动，用户态重执行原指令
+            return;
+        }
+
         // exceptions
         exception_handler(tf);
     }

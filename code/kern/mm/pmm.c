@@ -388,9 +388,6 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
     assert(start % PGSIZE == 0 && end % PGSIZE == 0);
     assert(USER_ACCESS(start, end));
 
-    // B3 阶段 share 尚未启用：true/false 都按“复制”处理
-    (void)share;
-
     for (; start < end; start += PGSIZE)
     {
         pte_t *ptep = get_pte(from, start, 0);
@@ -400,14 +397,29 @@ int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool shar
             continue;
         }
 
-        // TODO(COW): share parent page read-only
         struct Page *page = pte2page(*ptep);
+
+        if (share)
+        {
+            // COW：子进程直接共享父页，父子两侧都去掉写权限。
+            // page_insert 会自动 page_ref_inc，这里不要再加引用计数。
+            uint32_t perm = (uint32_t)(*ptep & (PTE_U | PTE_R | PTE_X));
+            if (page_insert(to, page, start, perm) != 0)
+            {
+                return -E_NO_MEM;
+            }
+            // 子映射建立成功后再把父页改成只读
+            *ptep &= ~PTE_W;
+            tlb_invalidate(from, start);
+            continue;
+        }
+
+        // 深拷贝：父页内容经“物理页 -> 内核虚拟地址”转换后逐字节拷贝
         struct Page *npage = alloc_page();
         if (npage == NULL)
         {
             return -E_NO_MEM;
         }
-        // 父页内容经“物理页 -> 内核虚拟地址”转换后逐字节拷贝
         memcpy(page2kva(npage), page2kva(page), PGSIZE);
 
         uint32_t perm = (uint32_t)(*ptep & (PTE_U | PTE_R | PTE_W | PTE_X));

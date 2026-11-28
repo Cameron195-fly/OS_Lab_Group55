@@ -222,7 +222,7 @@ int dup_mmap(struct mm_struct *to, struct mm_struct *from)
     {
         struct vma_struct *vma = le2vma(le, list_link);
 
-        // 先登记 vma，再复制该区间覆盖的页；顺序反过来会让页失去对应的 vma
+        // 先登记 vma，再共享该区间覆盖的页；顺序反过来会让页失去对应的 vma
         ret = mm_map(to, vma->vm_start, vma->vm_end - vma->vm_start,
                      vma->vm_flags, NULL);
         if (ret != 0)
@@ -231,7 +231,8 @@ int dup_mmap(struct mm_struct *to, struct mm_struct *from)
             return ret;
         }
 
-        ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, 0);
+        // COW：页不复制，父子共享同一物理页并置为只读
+        ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, 1);
         if (ret != 0)
         {
             unlock_mm(from);
@@ -239,6 +240,77 @@ int dup_mmap(struct mm_struct *to, struct mm_struct *from)
         }
     }
     unlock_mm(from);
+    return 0;
+}
+
+// lab5 Challenge(COW): 写保护缺页处理
+// 返回 0 表示已处理完毕，用户态重新执行原指令；非 0 表示无法处理，由上层结束进程
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
+{
+    if (mm == NULL)
+    {
+        return -E_INVAL;
+    }
+
+    // 页错误的出错地址带页内偏移，这里统一按页对齐处理
+    addr = ROUNDDOWN(addr, PGSIZE);
+
+    // 本实验只处理「页面已映射但被写保护」的写缺页。读缺页说明 PTE 的权限位本身
+    // 就不对（例如可执行但不可读），不能靠在缺页里"补权限"来掩盖，直接判非法。
+    if (error_code != CAUSE_STORE_PAGE_FAULT)
+    {
+        return -E_INVAL;
+    }
+
+    struct vma_struct *vma = find_vma(mm, addr);
+    if (vma == NULL)
+    {
+        // 地址不属于任何合法虚拟区间，野地址访问
+        return -E_INVAL;
+    }
+
+    if (!(vma->vm_flags & VM_WRITE))
+    {
+        // 写只读段属于非法访问
+        return -E_INVAL;
+    }
+
+    pte_t *ptep = get_pte(mm->pgdir, addr, 1);
+    if (ptep == NULL)
+    {
+        return -E_NO_MEM;
+    }
+    if (!(*ptep & PTE_V))
+    {
+        // 本实验不做按需分页，vma 内的页应当在装载时已经映射
+        return -E_INVAL;
+    }
+
+    struct Page *page = pte2page(*ptep);
+    uint32_t perm = (uint32_t)(*ptep & (PTE_U | PTE_R | PTE_X));
+
+    if (page_ref(page) == 1)
+    {
+        // 独占：就地恢复写权限，不复制物理页
+        *ptep = pte_create(page2ppn(page), perm | PTE_W);
+        tlb_invalidate(mm->pgdir, addr);
+        return 0;
+    }
+
+    // 共享：分配新页并拷入原内容，再用 page_insert 替换旧映射
+    // （page_insert 内部会让旧页引用计数减 1，不要手动再减）
+    struct Page *npage = alloc_page();
+    if (npage == NULL)
+    {
+        return -E_NO_MEM;
+    }
+    memcpy(page2kva(npage), page2kva(page), PGSIZE);
+
+    if (page_insert(mm->pgdir, npage, addr, perm | PTE_W) != 0)
+    {
+        free_page(npage);
+        return -E_NO_MEM;
+    }
     return 0;
 }
 
