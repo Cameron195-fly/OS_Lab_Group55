@@ -202,7 +202,7 @@ out:
     return ret;
 }
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2412386 dup_mmap
 // 2412386 唐港 —— dup_mmap：复制父进程的 vma 链表，并逐区间复制页映射
 int dup_mmap(struct mm_struct *to, struct mm_struct *from)
 {

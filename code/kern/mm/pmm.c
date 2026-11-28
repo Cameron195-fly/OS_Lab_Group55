@@ -381,7 +381,7 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 }
 
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2412386 copy_range
 // 2412386 唐港 —— copy_range：把父页表 [start, end) 的有效映射逐页复制到子页表
 int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
 {
