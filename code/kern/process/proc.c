@@ -304,8 +304,51 @@ put_pgdir(struct mm_struct *mm)
     free_page(kva2page(mm->pgdir));
 }
 
-//lab5 function3 YOUR CODE update copy_mm
+//lab5 function3 2412386 update copy_mm
+// 2412386 唐港 —— copy_mm：按内核线程 / CLONE_VM / 普通 fork 三条路径准备地址空间
+static int
+copy_mm(uint32_t clone_flags, struct proc_struct *proc)
+{
+    // 1) 内核线程：没有用户地址空间，沿用 alloc_proc 设好的 boot_pgdir_pa
+    if (current->mm == NULL)
+    {
+        return 0;
+    }
 
+    // 2) CLONE_VM：与父进程共享同一份 mm，引用计数加 1
+    if (clone_flags & CLONE_VM)
+    {
+        mm_count_inc(current->mm);
+        proc->mm = current->mm;
+        proc->pgdir = PADDR(proc->mm->pgdir);
+        return 0;
+    }
+
+    // 3) 普通 fork：新建 mm，复制父进程的 vma 与页映射
+    struct mm_struct *mm = mm_create();
+    if (mm == NULL)
+    {
+        return -E_NO_MEM;
+    }
+    if (setup_pgdir(mm) != 0)
+    {
+        mm_destroy(mm);
+        return -E_NO_MEM;
+    }
+    if (dup_mmap(mm, current->mm) != 0)
+    {
+        exit_mmap(mm);
+        put_pgdir(mm);
+        mm_destroy(mm);
+        return -E_NO_MEM;
+    }
+
+    // 新 mm 完全建好后才增加引用计数，避免失败清理时触发 assert
+    mm_count_inc(mm);
+    proc->mm = mm;
+    proc->pgdir = PADDR(mm->pgdir);
+    return 0;
+}
 
 
 //lab5 function2 2413541 copy_thread —— 在子进程内核栈顶放好 trapframe，并配置首次切换上下文
@@ -325,7 +368,63 @@ copy_thread(struct proc_struct *proc, uintptr_t esp, struct trapframe *tf)
     proc->context.sp = (uintptr_t)(proc->tf);
 }
 
-//lab5 function3 YOUR CODE
+//lab5 function3 2412386 do_fork
+// 2412386 唐港 —— do_fork：创建进程的总入口
+int
+do_fork(uint32_t clone_flags, uintptr_t stack, struct trapframe *tf)
+{
+    int ret = -E_NO_FREE_PROC;
+    struct proc_struct *proc;
+
+    // 进程数达到上限，不分配任何资源
+    if (nr_process >= MAX_PROCESS)
+    {
+        goto fork_out;
+    }
+
+    ret = -E_NO_MEM;
+    if ((proc = alloc_proc()) == NULL)
+    {
+        goto fork_out;
+    }
+
+    // set_links 依赖 proc->parent->cptr，parent 必须在挂接前设置好
+    proc->parent = current;
+
+    if (setup_kstack(proc) != 0)
+    {
+        goto bad_fork_cleanup_proc;
+    }
+
+    if ((ret = copy_mm(clone_flags, proc)) != 0)
+    {
+        goto bad_fork_cleanup_kstack;
+    }
+
+    copy_thread(proc, stack, tf);
+
+    // pid 分配、哈希表与进程链表挂接必须作为一个原子操作完成
+    bool intr_flag;
+    local_intr_save(intr_flag);
+    {
+        proc->pid = get_pid();
+        hash_proc(proc);
+        set_links(proc);
+    }
+    local_intr_restore(intr_flag);
+
+    wakeup_proc(proc);
+    ret = proc->pid;
+
+fork_out:
+    return ret;
+
+bad_fork_cleanup_kstack:
+    put_kstack(proc);
+bad_fork_cleanup_proc:
+    kfree(proc);
+    goto fork_out;
+}
 
 
 //lab5 function4 2413541 do_exit / do_yield / do_kill
