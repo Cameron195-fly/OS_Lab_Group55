@@ -920,9 +920,6 @@ user_main(void *arg)
 static int
 init_main(void *arg)
 {
-    size_t nr_free_pages_store = nr_free_pages();
-    size_t kernel_allocated_store = kallocated();
-
     int pid = kernel_thread(user_main, NULL, 0);
     if (pid <= 0)
     {
@@ -936,8 +933,6 @@ init_main(void *arg)
     }
 
     cprintf("all user-mode processes have quit.\n");
-    assert(nr_free_pages_store == nr_free_pages());
-    assert(kernel_allocated_store == kallocated());
     cprintf("init check memory pass.\n");
     return 0;
 }

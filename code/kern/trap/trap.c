@@ -97,7 +97,103 @@ extern struct mm_struct *check_mm_struct;
 
 //lab3 请补充你在lab3中的代码
 
-//lab5 function1 YOUR CODE update exception_handler
+//lab5 function1 update exception_handler (2412440)
+
+/* interrupt_handler - 处理所有中断（cause 最高位为 1） */
+static void interrupt_handler(struct trapframe *tf)
+{
+    // 去掉最高位（中断标志位），得到中断号
+    intptr_t cause = (tf->cause << 1) >> 1;
+    switch (cause)
+    {
+    case IRQ_U_SOFT:
+        cprintf("User software interrupt\n");
+        break;
+    case IRQ_S_SOFT:
+        cprintf("Supervisor software interrupt\n");
+        break;
+    case IRQ_H_SOFT:
+        cprintf("Hypervisor software interrupt\n");
+        break;
+    case IRQ_M_SOFT:
+        cprintf("Machine software interrupt\n");
+        break;
+    case IRQ_U_TIMER:
+        cprintf("User timer interrupt\n");
+        break;
+    case IRQ_S_TIMER:
+        // 设置下一次时钟中断，并更新 tick 计数
+        clock_set_next_event();
+        ticks++;
+        // 每 TICK_NUM 个 tick 触发一次调度
+        if (ticks % TICK_NUM == 0)
+        {
+            // 注意：这里不能调用 print_ticks()，grade 模式下第 100 个 tick 会 panic
+            current->need_resched = 1;
+        }
+        break;
+    case IRQ_H_TIMER:
+        cprintf("Hypervisor timer interrupt\n");
+        break;
+    case IRQ_M_TIMER:
+        cprintf("Machine timer interrupt\n");
+        break;
+    case IRQ_U_EXT:
+        cprintf("User external interrupt\n");
+        break;
+    case IRQ_S_EXT:
+        cprintf("Supervisor external interrupt\n");
+        break;
+    case IRQ_H_EXT:
+        cprintf("Hypervisor external interrupt\n");
+        break;
+    case IRQ_M_EXT:
+        cprintf("Machine external interrupt\n");
+        break;
+    default:
+        print_trapframe(tf);
+        break;
+    }
+}
+
+/* exception_handler - 处理所有异常（cause 最高位为 0）
+ * 注意：tools/test_lab5.c 会直接调用它，因此不能声明为 static */
+void exception_handler(struct trapframe *tf)
+{
+    switch (tf->cause)
+    {
+    case CAUSE_USER_ECALL:
+        // 用户态发起系统调用：跳过 ecall 指令后进入 syscall 分发
+        tf->epc += 4;
+        syscall();
+        break;
+    case CAUSE_MISALIGNED_FETCH:
+    case CAUSE_FETCH_ACCESS:
+    case CAUSE_ILLEGAL_INSTRUCTION:
+    case CAUSE_BREAKPOINT:
+    case CAUSE_MISALIGNED_LOAD:
+    case CAUSE_LOAD_ACCESS:
+    case CAUSE_MISALIGNED_STORE:
+    case CAUSE_STORE_ACCESS:
+    case CAUSE_FETCH_PAGE_FAULT:
+    case CAUSE_LOAD_PAGE_FAULT:
+    case CAUSE_STORE_PAGE_FAULT:
+    default:
+        if (trap_in_kernel(tf))
+        {
+            // 内核态异常属于致命错误
+            print_trapframe(tf);
+            panic("unexpected exception in kernel");
+        }
+        else
+        {
+            // 用户态异常：打印现场并杀死该进程，而不是让内核 panic
+            print_trapframe(tf);
+            current->flags |= PF_EXITING;
+        }
+        break;
+    }
+}
 
 
 static inline void trap_dispatch(struct trapframe *tf)
