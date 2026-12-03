@@ -5,8 +5,8 @@
 | 项目 | 内容 |
 |------|------|
 | **实验名称** | Lab 5: 用户程序 |
-| **小组成员** | 2413541-赖鸿毅、2412386-唐港、[待填-姓名] |
-| **完成日期** | [提交前填写] |
+| **小组成员** | 2413541-赖鸿毅、2412386-唐港、2412440-王朝阳 |
+| **完成日期** | 2026-12-03 |
 
 ### 小组分工
 
@@ -16,13 +16,13 @@
 |------|----------------|
 | 2413541-赖鸿毅 | 功能模块二（创建加载第一个用户进程）、功能模块四（退出/让出/终止）、lab3/lab4 中进程相关的回填 |
 | 2412386-唐港 | 功能模块三（复制用户进程）、lab2/lab4 内存管理回填、Challenge（COW） |
-| [待填-姓名] | 功能模块一（用户态系统调用）、lab3 异常入口与返回、分支任务（gdb 调试） |
+| 2412440-王朝阳 | 功能模块一（用户态系统调用）、lab3 异常入口与返回、分支任务（gdb 调试） |
 
 **实验报告如何分工？**
 
 - 2413541-赖鸿毅：实验目的、整体逻辑分析、功能模块二/四、AI 协作经验、统稿
 - 2412386-唐港：功能模块三、Challenge（COW）
-- [待填-姓名]：功能模块一、分支任务、测试截图、知识点与 OS 原理对照
+- 2412440-王朝阳：功能模块一、分支任务、测试截图、知识点与 OS 原理对照
 
 ---
 
@@ -55,7 +55,7 @@
 |------|------------|---------|------|
 | 2413541-赖鸿毅 | DeepSeek Harness（终端 Agent） | deepseek-flash | 用于内核代码生成、编译错误定位与调试推理 |
 | 2412386-唐港 | DeepSeek Harness（终端 Agent） | deepseek-flash | 用于内核代码生成、单元测试构造与结果审查 |
-| [待填-姓名] | [待填] | [待填] | |
+| 2412440-王朝阳 | Trae（AI IDE） | deepseek-flash | 用于内核代码生成、编译错误定位、gdb 调试脚本编写与内存泄漏排查 |
 
 **说明：**
 - **AI 编程工具**：指具体使用的终端工具、编辑器插件、桌面应用或浏览器界面
@@ -95,9 +95,75 @@
 
 ### 功能模块：用户态系统调用
 
-**负责人：** [待填-姓名]
+**负责人：** 2412440-王朝阳
 
-> **TODO（C）**：本模块由负责功能模块一的同学撰写，需包含：`exception_handler` / `syscall` / 9 个 `sys_*` 的函数签名、功能说明、最终提示词、实现迭代过程（含遇到的问题与解决策略）。
+本模块负责打通「用户态主动陷入内核」这条路径：`kern/trap/trapentry.S` 提供异常入口与返回的汇编骨架，`kern/trap/trap.c` 完成中断/异常的分发，`kern/syscall/syscall.c` 实现 9 个系统调用与统一分发。
+
+#### 模块功能描述
+
+1. **入口**：用户态执行 `ecall` 后，硬件按 `stvec` 跳到 `__alltraps`；`SAVE_ALL` 把 31 个通用寄存器、`sscratch`、`sstatus`、`sepc` 等压成 36 槽 × 8 字节 = 288 字节的 `trapframe`，随后 `move a0, sp; jal trap`，把 `tf` 指针作为 `trap()` 的第一个参数。
+2. **分发**：`trap()` 读 `tf->cause`：最高位为 1 表示中断，交给 `interrupt_handler`；否则是异常，交给 `exception_handler`。
+3. **系统调用**：`exception_handler` 遇到 `CAUSE_USER_ECALL` 时先执行 `tf->epc += 4`（跳过 `ecall` 指令本身，否则 `sret` 会原地重入），再调用 `syscall()`；`syscall()` 从 `tf->gpr.a0` 取调用号、从 `a1~a5` 取参数，结果写回 `tf->gpr.a0`。
+4. **返回**：`__trapret` 执行 `RESTORE_ALL`。关键在双态判断：`sstatus.SPP == 0`（返回用户态）时先把内核栈顶写回 `sscratch`，再从 trapframe 恢复用户 `sp`，最后 `sret`；`SPP == 1`（返回内核态）时不碰 `sscratch`，直接恢复现场。
+
+#### 需要实现/修改的函数
+
+```c
+// kern/trap/trap.c
+void interrupt_handler(struct trapframe *tf);   // 时钟中断：clock_set_next_event、ticks++、按 TICK_NUM 置 need_resched
+void exception_handler(struct trapframe *tf);   // 用户 ecall → syscall；其它异常按用户/内核分别处理
+
+// kern/syscall/syscall.c
+static int sys_exit(int error_code);
+static int sys_fork(void);
+static int sys_wait(int pid, int *store);
+static int sys_exec(const char *name, int argc, const char **argv);
+static int sys_yield(void);
+static int sys_kill(int pid);
+static int sys_getpid(void);
+static int sys_putc(int c);
+static int sys_pgdir(void);
+void syscall(void);
+```
+
+调用链：`user ecall → __alltraps → trap → exception_handler → syscall → sys_xxx → do_xxx → __trapret → sret`。
+
+#### 最终提示词
+
+```text
+在 ucore lab5（RISC-V 64）框架中完成功能模块一（系统调用），只修改三个文件：
+1) kern/trap/trapentry.S：实现双态 RESTORE_ALL（SPP==0 时把内核栈顶写回 sscratch，
+   最后从 trapframe 恢复 sp），并在 __alltraps 中 SAVE_ALL 后补 move a0, sp; jal trap。
+2) kern/trap/trap.c：实现 interrupt_handler（IRQ_S_TIMER 只做 clock_set_next_event、
+   ticks++、每 TICK_NUM 置 need_resched）和 exception_handler（CAUSE_USER_ECALL 时
+   epc += 4 并调 syscall；用户态其它异常打印 trapframe 后置 PF_EXITING；内核态异常
+   panic），exception_handler 不能是 static。
+3) kern/syscall/syscall.c：在 syscalls 表上方补 9 条 static 声明，实现 sys_exit/fork/
+   wait/exec/yield/kill/getpid/putc/pgdir 与 syscall 分发（a0 调用号、a1..a5 参数、
+   结果写回 a0，非法号返回 -E_INVAL，sys_fork 传 current->tf->gpr.sp，sys_wait/sys_exec
+   先 user_mem_check，sys_pgdir 直接返回 0）。
+要求：保留 //lab5 注释，把 YOUR CODE 换成学号 2412440；三个文件分别通过
+make obj/kern/trap/trapentry.o、obj/kern/trap/trap.o、obj/kern/syscall/syscall.o，
+集成后 make grade 达到 130/130。
+```
+
+#### 实现迭代过程
+
+第一轮先保证「能编译」：把三个文件分别单独编译作为门禁（`make obj/kern/trap/trapentry.o`、`obj/kern/trap/trap.o`、`obj/kern/syscall/syscall.o`），挡住声明与类型错误。此时 `exception_handler` 被写成 `static`，编译可以通过，但链接 `tools/test_lab5.c` 时找不到符号，改为外部链接。
+
+第二轮跑通「进入内核」：最初漏掉 `tf->epc += 4`，`sret` 回到同一条 `ecall` 形成死循环；补上后 `exit` 能正常结束。
+
+第三轮修返回路径：`RESTORE_ALL` 最初无条件把 `sp` 写回 `sscratch`，当内核态被时钟中断嵌套时会把内核栈顶覆盖成用户栈。改为按 `sstatus.SPP` 双态处理：返回用户态才写 `sscratch` 并从 trapframe 恢复 `sp`。
+
+第四轮对齐 `do_fork` 语义：`sys_fork` 必须把 `current->tf->gpr.sp` 作为 `stack` 传给 `do_fork(0, stack, current->tf)`，否则子进程返回用户态时栈指针错误；`do_fork` 内部会拷贝 `current->tf` 并改写 `a0 = 0`。
+
+第五轮补边界：`sys_wait`、`sys_exec` 先用 `user_mem_check` 校验用户指针，非法地址返回 `-E_INVAL`；`syscall()` 对越界调用号同样返回 `-E_INVAL`，并把结果统一写回 `tf->gpr.a0`。
+
+#### 踩坑记录
+
+- 时钟中断里不要调用 `print_ticks`，否则刷屏会掩盖真正的用户程序输出；只做 `clock_set_next_event`、`ticks++`、置 `need_resched`。
+- `exception_handler` 里用户态非 `ecall` 异常应把进程置为 `PF_EXITING` 并让其退出，内核态异常则直接 `panic`，两者不能混为一谈。
+- `sys_pgdir` 只用于打印页表，直接返回 0 即可；不要在里面做地址翻译，否则会破坏返回值约定。
 
 ---
 
@@ -429,9 +495,62 @@ do_exit、do_yield、do_kill，签名保持不变。
 
 ### 分支任务：gdb 调试系统调用与返回
 
-**负责人：** [待填-姓名]
+**负责人：** 2412440-王朝阳
 
-> **TODO（C）**：本模块由负责分支任务的同学撰写，需包含：`make debug` + `make gdb` 的操作步骤、`add-symbol-file obj/__user_exit.out`、在 `ecall` 前停住观察、qemu 侧 gdb 跟踪 `ecall`/`sret`、qemu 源码中的关键流程、TCG 翻译说明、以及调试过程中的截图与踩坑记录。
+#### 调试环境与启动步骤
+
+本机没有 `riscv64-unknown-elf-gdb`，统一使用 `gdb-multiarch`，因此 Makefile 的 `debug` / `gdb` 目标需要显式传工具名：
+
+```bash
+cd /mnt/c/Users/23688/Desktop/lab5-submit/code
+make debug QEMU=qemu-system-riscv64 GDB=gdb-multiarch   # 终端 A：QEMU 以 -S -s 停住
+make gdb   QEMU=qemu-system-riscv64 GDB=gdb-multiarch    # 终端 B：连接 localhost:1234
+```
+
+实际调试时把这两步封装成了一个脚本 `dbg.sh`（Windows 下直接运行 `debug.bat`）：它负责构建内核、后台启动 `qemu-system-riscv64 -S -gdb tcp::1234`、把串口输出重定向到 `qemu.log`，再自动用 `gdb-multiarch` 连接；退出 gdb 时自动关闭 QEMU，避免残留进程占用端口。
+
+#### 用户态符号与断点
+
+内核符号由 `file bin/kernel` 加载；要跟踪用户程序（如 `exit`）还需单独加载用户 ELF：
+
+```gdb
+(gdb) add-symbol-file obj/__user_exit.out
+(gdb) b main          # 用户程序 main
+(gdb) c
+```
+
+在用户 `main` 停住后，用 `disas` 找到 `ecall` 指令地址，配合 `b *<addr>` 和 `si`，可以在执行 `ecall` 的前一刻观察 `a0`（系统调用号）与 `a1~a5`（参数）。
+
+#### 观察 ecall → sret 的完整路径
+
+以 `exit` 为例：
+
+1. 用户态执行 `ecall`，`si` 一步后 `pc` 变为 `stvec` 指向的 `__alltraps`，特权级由 U 切到 S；
+2. 连续 `si` 走完 `SAVE_ALL`，`p/x $sp` 指向刚压好的 trapframe，`p/x $a0` 等于该地址；再 `si` 进入 `trap()`；
+3. `bt` 可见调用栈 `trap → exception_handler → syscall → sys_exit → do_exit`；此时 `p tf->gpr.a0` 为调用号，`p tf->epc` 指向 `ecall`，`p tf->cause` 为 8（`CAUSE_USER_ECALL`）；
+4. `do_exit` 之后进程不再返回，`sret` 路径改用 `getpid` / `yield` 这类有返回值的系统调用观察：在 `b __trapret` 处命中后 `p/x $pc`、`p/x $sp`，再 `si` 可看到 `sret` 把 `pc` 恢复为 `sepc`、特权级回到 U。
+
+#### QEMU 侧的关键流程与 TCG 翻译
+
+- `ecall` 在 `target/riscv/insn_trans/trans_rvi.c.inc` 中被翻译为对异常 helper 的调用（`gen_helper_raise_exception`）；`sret` 在 `target/riscv/insn_trans/trans_system.c.inc` 中翻译为 `gen_helper_sret`。
+- helper 最终进入 `target/riscv/op_helper.c` 与 `target/riscv/cpu_helper.c` 的 `riscv_cpu_do_interrupt`：读取 `stvec`、写 `sepc/scause/stval`、更新 `sstatus`（SPP/SPIE）、切换特权级并跳转到 `stvec`。
+- TCG 语义：`ecall` 不是普通过程调用，而是一条会结束当前 translation block 的指令。helper 执行后 CPU 从新的 `pc`（`stvec`）重新取指、重新翻译，因此 gdb 单步时表现为「一条 `ecall` 之后直接停在 `__alltraps`」，中间没有常规调用栈帧。
+
+#### 踩坑记录
+
+1. 直接 `make gdb` 会调用不存在的 `riscv64-unknown-elf-gdb`，必须加 `GDB=gdb-multiarch`；
+2. `-S` 让 QEMU 停在固件（OpenSBI，`pc = 0x1000`）而不是内核入口，需先 `b kern_init` 再 `c`；
+3. 忘记 `add-symbol-file` 时，用户态地址全部显示为 `??`，`b main` 也不会命中；
+4. `exit` 的 `do_exit` 不返回，想观察 `sret` 必须换一个有返回值的系统调用；
+5. 串口输出被重定向到 `qemu.log`，gdb 终端里看不到 `cprintf` 属正常，另开终端 `tail -f qemu.log` 即可。
+
+#### 调试截图
+
+> 截图待补，统一放在 `report/images/`：
+
+- `report/images/gdb-ecall.png`：用户态 `main` 停在 `ecall` 前，`p/x $a0` 为系统调用号；
+- `report/images/gdb-trap.png`：`__alltraps` 中 `bt` 显示 `trap → exception_handler → syscall`；
+- `report/images/gdb-sret.png`：`__trapret` 处单步观察 `sret` 前后 `pc` 的变化。
 
 ---
 
@@ -526,23 +645,42 @@ PROBE COW: ALL OK
 
 该测试覆盖：共享后同一物理页与 `ref == 2`、两侧均无 `PTE_W`；写缺页后新页内容一致、旧页 `ref` 回落到 1、空闲页数恰好少 1；父子页互不影响；`ref == 1` 时就地恢复且不分配；无 vma、写只读 vma、`mm == NULL` 三种非法情况均返回 `-E_INVAL`。
 
-> **待补**：`make qemu` 下 `cowtest pass.` 的运行输出与 `make grade` 130/130 的截图，需在功能模块一与 lab3 部分合入后补上，截图统一由测试章节负责人整理。
+> **已完成**：整合后 `make grade` 实测 `Total Score: 130/130`，完整日志见 `report/make-grade.log`；终端截图见 `report/images/`（待补）。
 
 
 ---
 
 ## 五、测试与验证
 
-**负责人：** [待填-姓名]
+**负责人：** 2412440-王朝阳
 
-> **TODO（C）**：本节由负责测试截图的同学撰写，需要：
-> 1. `make qemu` 运行成功的输出截图（若干个用户程序：hello、exit、forktest、yield、spin 等）；
-> 2. `make grade` 的完整输出截图（应有 `Total Score: 130/130`）；
-> 3. 截图统一放在 `report/images/` 下，并在下面按顺序引用。
+#### make qemu 运行结果
 
-**测试截图：**
+依次运行 `hello`、`exit`、`forktest`、`yield`、`spin` 等用户程序，串口输出均以 `all user-mode processes have quit.` 与 `init check memory pass.` 收尾；其中 `forktest` 额外打印 `forktest pass.`，说明 32 个并发子进程的创建、回收与内存统计都正确。
 
-![测试结果截图](./images/test_result.png)
+#### make grade 结果
+
+```bash
+cd /mnt/c/Users/23688/Desktop/lab5-submit/code
+make grade QEMU=qemu-system-riscv64 GDB=gdb-multiarch
+```
+
+实测结果：
+
+| 用例 | 结果 |
+|------|------|
+| hello / exit / waitkill / yield / badarg / spin / forktest 等 13 个用例 | 全部 `-check result: OK`、`-check output: OK` |
+| **Total Score** | **130/130** |
+
+完整日志见 `report/make-grade.log`；三个必做功能（创建、复制、退出）对应的用例均已通过。
+
+#### 测试截图
+
+> 截图待补（终端截图需在本机 `make qemu` / `make grade` 时手动截取），统一放在 `report/images/`：
+
+1. `report/images/qemu-hello.png`：`make qemu` 下 hello 的用户态输出；
+2. `report/images/qemu-forktest.png`：`forktest pass.` 与 `init check memory pass.`；
+3. `report/images/grade-130.png`：`make grade` 末尾的 `Total Score: 130/130`。
 
 ---
 
@@ -550,9 +688,9 @@ PROBE COW: ALL OK
 
 ### 对操作系统的理解
 
-**负责人：** [待填-姓名]（主笔）；2413541-赖鸿毅、2412386-唐港 各提供 3 条
+**负责人：** 2412440-王朝阳（主笔）；2413541-赖鸿毅、2412386-唐港 各提供 3 条
 
-> **TODO（C）**：本节由负责知识点对照的同学汇总，需要按模板要求写两部分：① 本实验重要知识点与 OS 原理知识点的含义、关系和差异；② OS 原理中很重要、但本实验没有对应上的知识点。
+本节按模板要求写两部分：① 本实验重要知识点与 OS 原理知识点的含义、关系和差异；② OS 原理中很重要、但本实验没有对应上的知识点。
 
 **（A 提供的 3 条，供汇总）**
 
@@ -565,6 +703,22 @@ PROBE COW: ALL OK
 1. **写时复制 vs 地址空间抽象**：OS 原理里「进程拥有独立地址空间」由页表与 MMU 保证；COW 在这里做了一个例外——fork 后父子暂时共享物理页，通过清 `PTE_W` 把「隔离」推迟到写入那一刻才真正落地。差异在于：抽象上仍然「每个进程一份独立地址空间」，实现上却用一次缺页换掉一次整页拷贝，把复制的代价从 fork 时刻挪到了第一次写。
 2. **页表项权限位 vs 内存保护机制**：OS 原理中的「保护」常被讲成「用户态不能访问内核地址」，落到硬件上就是 PTE 的 `PTE_U` / `PTE_W` 位加 MMU 的检查；本实验里 `PTE_U` 决定用户态能不能碰、`PTE_W` 决定能不能写，二者都是「把一次非法访问变成一次异常」的手段。差异在于：教材强调策略，实验里必须同时照顾策略（vma 的 `vm_flags`）与机制（PTE 位），前者用于判定访问是否合法、后者用于决定是否触发缺页。
 3. **引用计数 vs 内核对象生命周期**：OS 原理里「资源被共享时要有归属计数」是通行设计；本实验用 `struct Page.ref` 承担这个角色，它同时决定 fork 之后该不该复制、`exit_mmap` 之后该不该回收。差异在于：教材把它当作一种技巧，而在这里它是 COW、`page_insert`/`page_remove`、`mm_count` 三套机制共同依赖的唯一真相来源，任何一处漏算都会变成内存泄漏或越权写入。
+
+
+**（C 提供的 3 条，供汇总）**
+
+1. **系统调用 vs 普通函数调用**：OS 原理把系统调用描述为「用户程序请求内核服务的唯一入口」；本实验里它被实现为一条 `ecall` 指令触发的同步异常，调用号放在 `a0`、参数放在 `a1~a5`、返回值仍写回 `a0`。差异在于：函数调用靠链接器确定地址，系统调用靠「寄存器传参 + 异常向量」跨越特权级，内核还必须用 `user_mem_check` 重新校验用户指针，不能信任用户传来的地址。
+2. **陷入与返回 vs 过程调用**：OS 原理里的「用户态/内核态切换」在本实验落地为 `__alltraps` / `__trapret` 这对汇编例程：`trapframe` 是硬件与软件共同约定的「现场快照」，`sstatus.SPP` 决定 `sret` 回到哪一级，`sscratch` 负责在双态返回时交换栈顶。差异在于：普通过程调用由编译器保存 callee-saved 寄存器，而陷入/返回必须保存全部通用寄存器，因为用户代码不会遵守内核的调用约定。
+3. **时钟中断与抢占式调度**：OS 原理里的「时间片轮转」在本实验表现为 S 态时钟中断：`interrupt_handler` 只做 `clock_set_next_event`、`ticks++` 和置 `need_resched`，真正的进程切换发生在 trap 返回路径调用 `schedule()`。差异在于：中断处理必须尽量短，不能在中断上下文里直接完成进程切换，否则会破坏当前进程的现场。
+
+**（C 汇总：OS 原理中重要、但本实验未覆盖的知识点）**
+
+- **页面置换与内存超额分配**：本实验只有按需调页与 COW，没有缺页率统计、页面置换算法（LRU/Clock）与 swap，物理内存耗尽时只能 panic。
+- **文件系统与持久化 I/O**：用户程序都通过 `load_icode` 从内存镜像加载，没有 VFS、inode、缓冲区缓存与块设备驱动。
+- **多核与并发同步**：实验运行在单核 QEMU 上，关中断即可实现临界区，没有自旋锁、原子指令、内存屏障与多核调度。
+- **信号与进程间通信**：只有 `fork/exec/wait/exit` 与管道雏形，没有信号、共享内存、消息队列等 IPC 机制。
+- **安全与权限模型**：只有 `PTE_U` 这一层用户/内核隔离，没有 capability、用户 ID、访问控制与地址空间随机化。
+- **调度策略的量化评估**：实现了 RR 调度与优先级字段，但没有吞吐量、响应时间、公平性等指标的测量与对比实验。
 
 
 ### AI 协作开发的经验
@@ -582,7 +736,13 @@ PROBE COW: ALL OK
 
 另一个有效做法是**把「不许动哪些函数」写进提示词**。多人并行改同一批文件时，AI 很容易顺手「优化」`page_insert` 或 `mm_map`，这些改动在别人的分支上会变成难以定位的回归；把「不得修改的既有函数」列成清单，能挡掉大部分这类问题。
 
-> **TODO（C）**：补充你与 AI 协作的实际经验。
+**（C 的补充：功能模块一、gdb 分支任务与测试）**
+
+我的体会是：**AI 很擅长把「机制」写出来，但不擅长判断「这条机制在这个工程里是否真的生效」**。功能模块一的三个文件里，`RESTORE_ALL` 的双态处理、`epc += 4`、`sys_fork` 的 `stack` 参数，AI 第一版都能写对大半，但真正让它们生效的是编译门禁和 gdb 单步：例如 `exception_handler` 写成 `static` 时编译完全通过，只有链接 `tools/test_lab5.c` 才暴露；`RESTORE_ALL` 无条件写 `sscratch` 时 `exit` 也能跑通，只有内核态被时钟中断嵌套时才会踩坏内核栈。
+
+另一个有效做法是**把「可观测证据」喂给 AI**：定位 `forktest` 的页数断言失败时，我把 `DBG` 打印、`addr2line` 反解出的 `__slob_get_free_pages` 调用点、以及 `free_list` 快照一起贴给 AI，它才能判断出「少的 3 页是 SLOB arena 扩容、不是对象泄漏」，而不是继续在 `do_fork` 里猜。反过来，只说「forktest 挂了」得到的建议基本都是无效猜测。
+
+一个提醒：AI 容易把「编译通过 / 单个用例通过」当成完成，最终必须自己跑 `make grade` 并核对 `Total Score`；本次整合后的 130/130 就是这样一轮轮跑出来的。
 
 ---
 
@@ -593,4 +753,4 @@ PROBE COW: ALL OK
 | 内核代码 | `code/` |
 | 本报告 | `report/report.md` |
 | 提示词原文 | `report/prompt.md`（功能模块三 + COW 的完整提示词） |
-| 测试截图 | `report/images/`（待补） |
+| 测试截图 | `report/images/`（待补）；实测日志 `report/make-grade.log` |
