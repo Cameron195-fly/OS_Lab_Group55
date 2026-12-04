@@ -502,12 +502,12 @@ do_exit、do_yield、do_kill，签名保持不变。
 本机没有 `riscv64-unknown-elf-gdb`，统一使用 `gdb-multiarch`，因此 Makefile 的 `debug` / `gdb` 目标需要显式传工具名：
 
 ```bash
-cd /mnt/c/Users/23688/Desktop/lab5-submit/code
+cd code
 make debug QEMU=qemu-system-riscv64 GDB=gdb-multiarch   # 终端 A：QEMU 以 -S -s 停住
 make gdb   QEMU=qemu-system-riscv64 GDB=gdb-multiarch    # 终端 B：连接 localhost:1234
 ```
 
-实际调试时把这两步封装成了一个脚本 `dbg.sh`（Windows 下直接运行 `debug.bat`）：它负责构建内核、后台启动 `qemu-system-riscv64 -S -gdb tcp::1234`、把串口输出重定向到 `qemu.log`，再自动用 `gdb-multiarch` 连接；退出 gdb 时自动关闭 QEMU，避免残留进程占用端口。
+实际调试时手工开两个终端即可：终端 A 停住并把串口输出重定向到文件（`-serial file:qemu.log`），终端 B 用 `gdb-multiarch` 连接 `localhost:1234`；调试结束在终端 A `Ctrl-A X` 退出 QEMU，避免残留进程占用端口。
 
 #### 用户态符号与断点
 
@@ -525,32 +525,34 @@ make gdb   QEMU=qemu-system-riscv64 GDB=gdb-multiarch    # 终端 B：连接 loc
 
 以 `exit` 为例：
 
-1. 用户态执行 `ecall`，`si` 一步后 `pc` 变为 `stvec` 指向的 `__alltraps`，特权级由 U 切到 S；
-2. 连续 `si` 走完 `SAVE_ALL`，`p/x $sp` 指向刚压好的 trapframe，`p/x $a0` 等于该地址；再 `si` 进入 `trap()`；
-3. `bt` 可见调用栈 `trap → exception_handler → syscall → sys_exit → do_exit`；此时 `p tf->gpr.a0` 为调用号，`p tf->epc` 指向 `ecall`，`p tf->cause` 为 8（`CAUSE_USER_ECALL`）；
-4. `do_exit` 之后进程不再返回，`sret` 路径改用 `getpid` / `yield` 这类有返回值的系统调用观察：在 `b __trapret` 处命中后 `p/x $pc`、`p/x $sp`，再 `si` 可看到 `sret` 把 `pc` 恢复为 `sepc`、特权级回到 U。
+1. 在 `ecall`（`0x800104`）上设断点，命中后 `p/x $a0` 为 `0x1e`（`SYS_exit`），`x/i $pc` 显示该处正是 `ecall`；
+2. `b __alltraps` 后 `c`，命中时 `bt` 只能看到 `__alltraps` 与用户侧 `cputch` 帧——汇编入口尚未把内核调用链展开；
+3. 再 `b exception_handler` 后 `c`，此处 `bt` 为 `exception_handler → trap_dispatch → trap → __alltraps`；`p tf->cause` 为 8（`CAUSE_USER_ECALL`），`p/x tf->epc` 为 `0x800104`，`p/x tf->gpr.a0` 为 `0x1e`；
+4. `sret` 位于 `__trapret+86`（`0xffffffffc0200eaa`）：`b *0xffffffffc0200eaa` 后 `c` 命中，`x/i $pc` 显示 `sret`，执行后 `pc` 由 `sepc` 恢复、特权级回到 U。
 
 #### QEMU 侧的关键流程与 TCG 翻译
 
-- `ecall` 在 `target/riscv/insn_trans/trans_rvi.c.inc` 中被翻译为对异常 helper 的调用（`gen_helper_raise_exception`）；`sret` 在 `target/riscv/insn_trans/trans_system.c.inc` 中翻译为 `gen_helper_sret`。
-- helper 最终进入 `target/riscv/op_helper.c` 与 `target/riscv/cpu_helper.c` 的 `riscv_cpu_do_interrupt`：读取 `stvec`、写 `sepc/scause/stval`、更新 `sstatus`（SPP/SPIE）、切换特权级并跳转到 `stvec`。
-- TCG 语义：`ecall` 不是普通过程调用，而是一条会结束当前 translation block 的指令。helper 执行后 CPU 从新的 `pc`（`stvec`）重新取指、重新翻译，因此 gdb 单步时表现为「一条 `ecall` 之后直接停在 `__alltraps`」，中间没有常规调用栈帧。
+- `ecall` 在 `target/riscv/insn_trans/trans_privileged.c.inc:21` 的 `trans_ecall()` 中被翻译为对 `gen_helper_raise_exception` 的调用；`sret` 在同一文件 `:78` 的 `gen_helper_sret` 中翻译。
+- 运行期由 `target/riscv/op_helper.c` 的 `helper_raise_exception` / `helper_sret` 完成陷阱与返回，再由 `target/riscv/cpu_helper.c` 的 `riscv_cpu_do_interrupt()` 写 `sepc/scause/stvec`、更新 `sstatus`（SPP/SPIE）并切换特权级。
+- TCG 语义：`ecall` 不是普通过程调用，而是一条会结束当前 translation block 的指令。helper 执行后 CPU 从新的 `pc`（`stvec`）重新取指、重新翻译，因此内核侧不会出现常规调用栈帧。注意 QEMU 的 gdbstub 单步要等异常被处理并 `sret` 返回后才算完成，所以在 `ecall` 上 `si` 会直接停在 `0x800108`；要观察内核侧，必须先 `b __alltraps`（或 `b exception_handler`）再 `c`。
 
 #### 踩坑记录
 
 1. 直接 `make gdb` 会调用不存在的 `riscv64-unknown-elf-gdb`，必须加 `GDB=gdb-multiarch`；
 2. `-S` 让 QEMU 停在固件（OpenSBI，`pc = 0x1000`）而不是内核入口，需先 `b kern_init` 再 `c`；
 3. 忘记 `add-symbol-file` 时，用户态地址全部显示为 `??`，`b main` 也不会命中；
-4. `exit` 的 `do_exit` 不返回，想观察 `sret` 必须换一个有返回值的系统调用；
-5. 串口输出被重定向到 `qemu.log`，gdb 终端里看不到 `cprintf` 属正常，另开终端 `tail -f qemu.log` 即可。
+4. `exit` 的 `do_exit` 不返回，观察 `sret` 要在 `__trapret` 的 `sret` 指令上下断点，而不是在 `sys_exit` 之后单步；
+5. 为不干扰 gdb，串口可重定向到文件（`-serial file:qemu.log`），gdb 终端里自然看不到 `cprintf`，另开终端 `tail -f` 即可。
 
 #### 调试截图
 
-> 截图待补，统一放在 `report/images/`：
+以下截图均为本机实测（`make build-exit` + `qemu-system-riscv64 -kernel bin/ucore.img -s -S` + `gdb-multiarch`）：
 
-- `report/images/gdb-ecall.png`：用户态 `main` 停在 `ecall` 前，`p/x $a0` 为系统调用号；
-- `report/images/gdb-trap.png`：`__alltraps` 中 `bt` 显示 `trap → exception_handler → syscall`；
-- `report/images/gdb-sret.png`：`__trapret` 处单步观察 `sret` 前后 `pc` 的变化。
+![用户态停在 ecall 前](./images/gdb-ecall.png)
+
+![__alltraps 与 exception_handler 的调用栈](./images/gdb-trap.png)
+
+![__trapret 处的 sret](./images/gdb-sret.png)
 
 ---
 
@@ -645,7 +647,7 @@ PROBE COW: ALL OK
 
 该测试覆盖：共享后同一物理页与 `ref == 2`、两侧均无 `PTE_W`；写缺页后新页内容一致、旧页 `ref` 回落到 1、空闲页数恰好少 1；父子页互不影响；`ref == 1` 时就地恢复且不分配；无 vma、写只读 vma、`mm == NULL` 三种非法情况均返回 `-E_INVAL`。
 
-> **已完成**：整合后 `make grade` 实测 `Total Score: 130/130`，完整日志见 `report/make-grade.log`；终端截图见 `report/images/`（待补）。
+> **已完成**：整合后 `make grade` 实测 `Total Score: 130/130`，完整日志见 `report/make-grade.log`，终端截图见 `report/images/grade-130.png`。
 
 
 ---
@@ -661,7 +663,7 @@ PROBE COW: ALL OK
 #### make grade 结果
 
 ```bash
-cd /mnt/c/Users/23688/Desktop/lab5-submit/code
+cd code
 make grade QEMU=qemu-system-riscv64 GDB=gdb-multiarch
 ```
 
@@ -676,11 +678,13 @@ make grade QEMU=qemu-system-riscv64 GDB=gdb-multiarch
 
 #### 测试截图
 
-> 截图待补（终端截图需在本机 `make qemu` / `make grade` 时手动截取），统一放在 `report/images/`：
+以下截图均为本机实测：
 
-1. `report/images/qemu-hello.png`：`make qemu` 下 hello 的用户态输出；
-2. `report/images/qemu-forktest.png`：`forktest pass.` 与 `init check memory pass.`；
-3. `report/images/grade-130.png`：`make grade` 末尾的 `Total Score: 130/130`。
+![qemu 运行 hello](./images/qemu-hello.png)
+
+![qemu 运行 forktest](./images/qemu-forktest.png)
+
+![make grade 结果](./images/grade-130.png)
 
 ---
 
@@ -753,4 +757,4 @@ make grade QEMU=qemu-system-riscv64 GDB=gdb-multiarch
 | 内核代码 | `code/` |
 | 本报告 | `report/report.md` |
 | 提示词原文 | `report/prompt.md`（功能模块三 + COW 的完整提示词） |
-| 测试截图 | `report/images/`（待补）；实测日志 `report/make-grade.log` |
+| 测试截图 | `report/images/`（6 张）；实测日志 `report/make-grade.log` |
