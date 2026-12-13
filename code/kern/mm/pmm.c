@@ -88,6 +88,75 @@ size_t nr_free_pages(void)
 }
 
 //lab2 请补充你在lab2中的代码
+// page_init - 物理内存探测 + Page 描述符数组布局 + 空闲区交给 pmm_manager
+static void
+page_init(void)
+{
+    extern char end[];
+
+    // 0) 物理内存的真实范围由设备树给出，不能假设起止地址
+    uint64_t mem_base = get_memory_base();
+    uint64_t mem_size = get_memory_size();
+    if (mem_base == 0 || mem_size == 0)
+    {
+        panic("page_init: invalid physical memory info from DTB");
+    }
+
+    // 可管理上界：超出框架映射范围的部分直接截断
+    uint64_t mem_end = mem_base + mem_size;
+    uint64_t manageable_end = (uint64_t)KERNTOP - PHYSICAL_MEMORY_OFFSET;
+    if (mem_end > manageable_end)
+    {
+        mem_end = manageable_end;
+    }
+    if (mem_end <= mem_base)
+    {
+        panic("page_init: empty manageable physical memory range");
+    }
+
+    // 1) 先确定虚实偏移，后面的 PADDR/KADDR 都依赖它
+    va_pa_offset = PHYSICAL_MEMORY_OFFSET;
+
+    // npage 是可管理物理页号的上界（描述符下标 0 对应物理页 nbase）
+    npage = PPN(mem_end);
+    if (npage <= nbase)
+    {
+        panic("page_init: no manageable physical page");
+    }
+
+    // 2) 描述符数组紧跟在内核镜像末尾，按页对齐
+    pages = (struct Page *)ROUNDUP((uintptr_t)end, PGSIZE);
+    uintptr_t pages_end = (uintptr_t)pages + (npage - nbase) * sizeof(struct Page);
+    // 空闲区起点向上对齐、终点向下对齐，只交出完整页
+    uintptr_t free_start_pa = ROUNDUP(PADDR(pages_end), PGSIZE);
+    uintptr_t free_end_pa = ROUNDDOWN((uintptr_t)mem_end, PGSIZE);
+
+    // 3) [nbase, npage) 的描述符全部清零并标 Reserved；
+    //    init_memmap 内部会断言待登记页是 Reserved 的，所以必须先做这一步
+    struct Page *p = pages;
+    for (size_t i = 0; i < npage - nbase; i++, p++)
+    {
+        p->flags = 0;
+        p->property = 0;
+        set_page_ref(p, 0);
+        SetPageReserved(p);
+    }
+
+    cprintf("physical memory map:\n");
+    cprintf("  memory: [0x%016lx, 0x%016lx], npage = %lu\n",
+            (unsigned long)mem_base, (unsigned long)(mem_end - 1),
+            (unsigned long)npage);
+
+    // 4) 描述符数组之后的完整页交给 pmm_manager；连一页都没有时只提示、不 panic
+    if (free_start_pa < free_end_pa)
+    {
+        init_memmap(pa2page(free_start_pa), (free_end_pa - free_start_pa) / PGSIZE);
+    }
+    else
+    {
+        cprintf("page_init: no complete free page after the page descriptor array\n");
+    }
+}
 
 // boot_map_segment - setup&enable the paging mechanism
 // parameters
@@ -320,8 +389,105 @@ void exit_range(pde_t *pgdir, uintptr_t start, uintptr_t end)
 }
 
 //lab4 请补充你在lab4中的代码
+// page_insert - 建立线性地址 la 到物理页 page 的映射
+int page_insert(pde_t *pgdir, struct Page *page, uintptr_t la, uint32_t perm)
+{
+    // create=1：中间级页表不存在时按需分配
+    pte_t *ptep = get_pte(pgdir, la, 1);
+    if (ptep == NULL)
+    {
+        return -E_NO_MEM;
+    }
+
+    // 必须先加引用再处理旧映射：新旧同页时先减可能把正在用的页释放掉
+    page_ref_inc(page);
+    if (*ptep & PTE_V)
+    {
+        struct Page *old_page = pte2page(*ptep);
+        if (old_page == page)
+        {
+            // 同一页只更新权限，把多加的引用还回去，净变化为 0
+            page_ref_dec(page);
+        }
+        else
+        {
+            // 不同页：拆掉旧映射（旧页引用减 1，归零则释放）
+            page_remove_pte(pgdir, la, ptep);
+        }
+    }
+
+    // pte_create 会自动补 PTE_V
+    *ptep = pte_create(page2ppn(page), perm);
+    tlb_invalidate(pgdir, la);
+    return 0;
+}
+
+// page_remove - 拆除线性地址 la 上的映射
+void page_remove(pde_t *pgdir, uintptr_t la)
+{
+    // create=0：不允许为了删除而分配页表页
+    pte_t *ptep = get_pte(pgdir, la, 0);
+    if (ptep == NULL)
+    {
+        return;
+    }
+    // 有效性判断、减引用、归零释放与刷 TLB 都交给 page_remove_pte
+    page_remove_pte(pgdir, la, ptep);
+}
 
 //lab5 请补充你在lab5中的代码
+// copy_range - 把父页表 [start, end) 的有效映射复制到子页表
+int copy_range(pde_t *to, pde_t *from, uintptr_t start, uintptr_t end, bool share)
+{
+    assert(start % PGSIZE == 0 && end % PGSIZE == 0);
+    assert(USER_ACCESS(start, end));
+
+    for (; start < end; start += PGSIZE)
+    {
+        // 只查不建：父进程没访问过的页，子进程也不建映射
+        pte_t *ptep = get_pte(from, start, 0);
+        if (ptep == NULL || !(*ptep & PTE_V))
+        {
+            continue;
+        }
+
+        struct Page *page = pte2page(*ptep);
+
+        if (share)
+        {
+            // COW 共享：子映射只读，父侧稍后也清掉 PTE_W
+            uint32_t perm = (uint32_t)(*ptep & (PTE_U | PTE_R | PTE_X));
+            if (page_insert(to, page, start, perm) != 0)
+            {
+                // 此刻父侧还没改，可直接交给上层回滚
+                return -E_NO_MEM;
+            }
+            // 顺序不能反：先建好子映射，再写保护父侧
+            *ptep &= ~PTE_W;
+            tlb_invalidate(from, start);
+        }
+        else
+        {
+            // 深拷贝：每个子页得到独立物理页
+            struct Page *new_page = alloc_page();
+            if (new_page == NULL)
+            {
+                return -E_NO_MEM;
+            }
+            // PTE_ADDR 是物理地址，两端都必须经 page2kva 换成可访问的虚拟地址
+            memcpy(page2kva(new_page), page2kva(page), PGSIZE);
+
+            uint32_t perm = (uint32_t)(*ptep & (PTE_U | PTE_R | PTE_W | PTE_X));
+            if (page_insert(to, new_page, start, perm) != 0)
+            {
+                // 失败时新页还没被引用（ref 仍为 0），可直接释放
+                free_page(new_page);
+                return -E_NO_MEM;
+            }
+        }
+    }
+    return 0;
+}
 
 
 
