@@ -83,6 +83,35 @@ void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
 //lab6 function1-1 YOUR CODE update alloc_proc 
+// 2413541 赖鸿毅  lab4/lab5 回填：alloc_proc —— 分配并初始化进程控制块
+static struct proc_struct *
+alloc_proc(void)
+{
+    struct proc_struct *proc = kmalloc(sizeof(struct proc_struct));
+    if (proc != NULL)
+    {
+        memset(proc, 0, sizeof(struct proc_struct));
+        proc->state = PROC_UNINIT;
+        proc->pid = -1;
+        proc->runs = 0;
+        proc->kstack = 0;
+        proc->need_resched = 0;
+        proc->parent = NULL;
+        proc->mm = NULL;
+        memset(&(proc->context), 0, sizeof(struct context));
+        proc->tf = NULL;
+        // pgdir 存的是页表物理地址，proc_run 里直接用来写 satp
+        proc->pgdir = boot_pgdir_pa;
+        proc->flags = 0;
+        memset(proc->name, 0, PROC_NAME_LEN + 1);
+        list_init(&(proc->list_link));
+        list_init(&(proc->hash_link));
+        proc->exit_code = 0;
+        proc->wait_state = 0;
+        proc->cptr = proc->optr = proc->yptr = NULL;
+    }
+    return proc;
+}
 
 // set_proc_name - set the name of proc
 char *
@@ -297,4 +326,58 @@ void lab6_set_priority(uint32_t priority)
         current->lab6_priority = 1;
     else
         current->lab6_priority = priority;
+}
+
+// ------------------------------------------------------------------
+// lab4/lab5 回填：内核线程、idleproc/initproc 启动链、上下文切换入口
+// 2413541 赖鸿毅
+// ------------------------------------------------------------------
+
+// kernel_thread - 造一个 trapframe，让新进程从 kernel_thread_entry 开始跑
+int kernel_thread(int (*fn)(void *), void *arg, uint32_t clone_flags)
+{
+    struct trapframe tf;
+    memset(&tf, 0, sizeof(struct trapframe));
+
+    // kernel_thread_entry 是 "move a0, s1; jalr s0"，所以 fn 放 s0、arg 放 s1
+    tf.gpr.s0 = (uintptr_t)fn;
+    tf.gpr.s1 = (uintptr_t)arg;
+    tf.epc = (uintptr_t)kernel_thread_entry;
+
+    // 返回到 S 态并开中断；内核线程与父进程共享地址空间，带 CLONE_VM
+    tf.status = (read_csr(sstatus) | SSTATUS_SPP | SSTATUS_SPIE) & ~SSTATUS_SIE;
+
+    return do_fork(clone_flags | CLONE_VM, 0, &tf);
+}
+
+// proc_run - 切到 proc：更新 current、切页表、再 switch_to 换上下文
+void proc_run(struct proc_struct *proc)
+{
+    if (proc != current)
+    {
+        bool intr_flag;
+        struct proc_struct *prev = current;
+
+        local_intr_save(intr_flag);
+        {
+            current = proc;
+            // proc->pgdir 是物理地址：Sv39 的 MODE 在 bit63..60，PPN 在 bit43..0
+            write_csr(satp, 0x8000000000000000 | (proc->pgdir >> RISCV_PGSHIFT));
+            flush_tlb();
+            switch_to(&(prev->context), &(proc->context));
+        }
+        local_intr_restore(intr_flag);
+    }
+}
+
+// cpu_idle - idleproc 的主循环，也是开机后第一个调度点
+void cpu_idle(void)
+{
+    while (1)
+    {
+        if (current->need_resched)
+        {
+            schedule();
+        }
+    }
 }
