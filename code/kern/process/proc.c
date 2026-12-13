@@ -82,7 +82,7 @@ void kernel_thread_entry(void);
 void forkrets(struct trapframe *tf);
 void switch_to(struct context *from, struct context *to);
 
-//lab6 function1-1 YOUR CODE update alloc_proc 
+//lab6 function1-1 2413541 update alloc_proc 
 // 2413541 赖鸿毅  lab4/lab5 回填：alloc_proc —— 分配并初始化进程控制块
 static struct proc_struct *
 alloc_proc(void)
@@ -109,6 +109,19 @@ alloc_proc(void)
         proc->exit_code = 0;
         proc->wait_state = 0;
         proc->cptr = proc->optr = proc->yptr = NULL;
+        // ---- lab6：调度框架相关字段，让新进程进入调度器前状态确定 ----
+        // 所属运行队列，入队前为空
+        proc->rq = NULL;
+        // RR 调度用的链表结点，必须自己指向自己
+        list_init(&(proc->run_link));
+        // 剩余时间片，入队时由调度类按 rq->max_time_slice 重置
+        proc->time_slice = 0;
+        // Stride 调度用的斜堆结点
+        skew_heap_init(&(proc->lab6_run_pool));
+        // 当前 stride 值，入队/首次调度由调度类维护
+        proc->lab6_stride = 0;
+        // 优先级，默认 1（lab6_set_priority 可覆盖）
+        proc->lab6_priority = 1;
     }
     return proc;
 }
