@@ -203,6 +203,114 @@ out:
 }
 
 //lab5  请补充你在lab5中的代码
+// dup_mmap - 复制父进程的 vma 集合，并以只读共享方式复制页映射（COW）
+int dup_mmap(struct mm_struct *to, struct mm_struct *from)
+{
+    if (to == NULL || from == NULL)
+    {
+        return -E_INVAL;
+    }
+    // 内核线程没有用户地址空间，子 mm 保持为空
+    if (list_empty(&(from->mmap_list)))
+    {
+        return 0;
+    }
+
+    int ret = 0;
+    lock_mm(from);
+    list_entry_t *list = &(from->mmap_list), *le = list;
+    while ((le = list_next(le)) != list)
+    {
+        // 只读遍历父链表，绝不修改父的 vma
+        struct vma_struct *vma = le2vma(le, list_link);
+
+        ret = mm_map(to, vma->vm_start, vma->vm_end - vma->vm_start,
+                     vma->vm_flags, NULL);
+        if (ret != 0)
+        {
+            unlock_mm(from);
+            return ret;
+        }
+
+        // share=1：lab6 统一 COW，父子共享只读，写时由 do_pgfault 兑现
+        ret = copy_range(to->pgdir, from->pgdir, vma->vm_start, vma->vm_end, 1);
+        if (ret != 0)
+        {
+            unlock_mm(from);
+            return -E_NO_MEM;
+        }
+    }
+    unlock_mm(from);
+    return 0;
+}
+
+// do_pgfault - 写保护缺页处理（COW 兑现）
+int do_pgfault(struct mm_struct *mm, uint32_t error_code, uintptr_t addr)
+{
+    if (mm == NULL)
+    {
+        return -E_INVAL;
+    }
+
+    // tval 可能带页内偏移，页表操作一律用页首地址
+    addr = ROUNDDOWN(addr, PGSIZE);
+
+    // 本实验只处理写缺页（COW），不做按需分页
+    if (error_code != CAUSE_STORE_PAGE_FAULT)
+    {
+        return -E_INVAL;
+    }
+
+    struct vma_struct *vma = find_vma(mm, addr);
+    if (vma == NULL)
+    {
+        return -E_INVAL; // 野地址
+    }
+    if (!(vma->vm_flags & VM_WRITE))
+    {
+        return -E_INVAL; // 写只读段
+    }
+
+    // create=1：允许补建中间级页表
+    pte_t *ptep = get_pte(mm->pgdir, addr, 1);
+    if (ptep == NULL)
+    {
+        return -E_NO_MEM;
+    }
+    if (!(*ptep & PTE_V))
+    {
+        // vma 覆盖但页从未装入；本实验不支持按需装入
+        return -E_INVAL;
+    }
+
+    struct Page *page = pte2page(*ptep);
+    // 原权限先去掉 W，后续按需补回
+    uint32_t perm = (uint32_t)(*ptep & (PTE_U | PTE_R | PTE_X));
+
+    if (page_ref(page) == 1)
+    {
+        // 独占：直接改 PTE 恢复可写（不能用 page_insert，它会多记一次引用）
+        *ptep = pte_create(page2ppn(page), perm | PTE_W);
+        tlb_invalidate(mm->pgdir, addr);
+        return 0;
+    }
+
+    // 仍被共享：分配新页并整页复制，再把该地址换到新页
+    struct Page *new_page = alloc_page();
+    if (new_page == NULL)
+    {
+        return -E_NO_MEM;
+    }
+    memcpy(page2kva(new_page), page2kva(page), PGSIZE);
+
+    if (page_insert(mm->pgdir, new_page, addr, perm | PTE_W) != 0)
+    {
+        // 失败时新页引用计数仍为 0，可直接释放
+        free_page(new_page);
+        return -E_NO_MEM;
+    }
+    return 0;
+}
 
 void exit_mmap(struct mm_struct *mm)
 {
