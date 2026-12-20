@@ -52,7 +52,7 @@ void sched_init(void)
 {
     list_init(&timer_list);
 
-    sched_class = &default_sched_class;
+    sched_class = &stride_sched_class;
 
     rq = &__rq;
     rq->max_time_slice = MAX_TIME_SLICE;
@@ -84,4 +84,39 @@ void wakeup_proc(struct proc_struct *proc)
     local_intr_restore(intr_flag);
 }
 
-//lab4 请补充你在lab4中的代码
+//lab4 2412440: schedule —— 基于调度类完成进程切换
+void schedule(void)
+{
+    bool intr_flag;
+    struct proc_struct *next = NULL;
+
+    local_intr_save(intr_flag);
+    {
+        // 主动让出或被抢占后，清掉重调度标志
+        current->need_resched = 0;
+
+        // 当前进程仍可运行则重新放回就绪队列（idleproc 由封装函数过滤）
+        if (current->state == PROC_RUNNABLE)
+        {
+            sched_class_enqueue(current);
+        }
+
+        // 由当前调度类挑选下一个进程；为空时退回 idleproc
+        next = sched_class_pick_next();
+        if (next == NULL)
+        {
+            next = idleproc;
+        }
+        else
+        {
+            sched_class_dequeue(next);
+        }
+        next->runs++;
+
+        if (next != current)
+        {
+            proc_run(next);
+        }
+    }
+    local_intr_restore(intr_flag);
+}

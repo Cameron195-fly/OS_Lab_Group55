@@ -95,12 +95,115 @@ void print_regs(struct pushregs *gpr)
 
 extern struct mm_struct *check_mm_struct;
 
-//lab6 function1-2 YOUR CODE update interrupt_handler
-
 void kernel_execve_ret(struct trapframe *tf, uintptr_t kstacktop);
 
+/* interrupt_handler - 处理所有中断（cause 最高位为 1）
+ * lab6 function1-2 (2412440) */
+static void interrupt_handler(struct trapframe *tf)
+{
+    // 去掉最高位（中断标志位），得到中断号
+    intptr_t cause = (tf->cause << 1) >> 1;
+    switch (cause)
+    {
+    case IRQ_U_SOFT:
+        cprintf("User software interrupt\n");
+        break;
+    case IRQ_S_SOFT:
+        cprintf("Supervisor software interrupt\n");
+        break;
+    case IRQ_H_SOFT:
+        cprintf("Hypervisor software interrupt\n");
+        break;
+    case IRQ_M_SOFT:
+        cprintf("Machine software interrupt\n");
+        break;
+    case IRQ_U_TIMER:
+        cprintf("User timer interrupt\n");
+        break;
+    case IRQ_S_TIMER:
+        // 设置下一次时钟中断，并更新 tick 计数
+        clock_set_next_event();
+        ticks++;
+        // 将时钟事件通知给当前调度类（RR/Stride 在 proc_tick 中决定是否置 need_resched）
+        if (current != NULL)
+        {
+            sched_class_proc_tick(current);
+        }
+        break;
+    case IRQ_H_TIMER:
+        cprintf("Hypervisor timer interrupt\n");
+        break;
+    case IRQ_M_TIMER:
+        cprintf("Machine timer interrupt\n");
+        break;
+    case IRQ_U_EXT:
+        cprintf("User external interrupt\n");
+        break;
+    case IRQ_S_EXT:
+        cprintf("Supervisor external interrupt\n");
+        break;
+    case IRQ_H_EXT:
+        cprintf("Hypervisor external interrupt\n");
+        break;
+    case IRQ_M_EXT:
+        cprintf("Machine external interrupt\n");
+        break;
+    default:
+        print_trapframe(tf);
+        break;
+    }
+}
 
-//lab5 请补充你在lab5中的代码
+/* exception_handler - 处理所有异常（cause 最高位为 0）
+ * lab5 (2412440) */
+void exception_handler(struct trapframe *tf)
+{
+    switch (tf->cause)
+    {
+    case CAUSE_USER_ECALL:
+        // 用户态发起系统调用：跳过 ecall 指令后进入 syscall 分发
+        tf->epc += 4;
+        syscall();
+        break;
+    case CAUSE_LOAD_PAGE_FAULT:
+    case CAUSE_STORE_PAGE_FAULT:
+        // 用户态页错误：交给 do_pgfault 处理（含 COW 写保护缺页）
+        if (current != NULL && !trap_in_kernel(tf))
+        {
+            if (do_pgfault(current->mm, tf->cause, tf->tval) == 0)
+            {
+                break;
+            }
+            print_trapframe(tf);
+            current->flags |= PF_EXITING;
+            break;
+        }
+        // 内核态页错误：属于致命错误，进入下方通用处理
+    case CAUSE_MISALIGNED_FETCH:
+    case CAUSE_FETCH_ACCESS:
+    case CAUSE_ILLEGAL_INSTRUCTION:
+    case CAUSE_BREAKPOINT:
+    case CAUSE_MISALIGNED_LOAD:
+    case CAUSE_LOAD_ACCESS:
+    case CAUSE_MISALIGNED_STORE:
+    case CAUSE_STORE_ACCESS:
+    case CAUSE_FETCH_PAGE_FAULT:
+    default:
+        if (trap_in_kernel(tf))
+        {
+            // 内核态异常属于致命错误
+            print_trapframe(tf);
+            panic("unexpected exception in kernel");
+        }
+        else
+        {
+            // 用户态异常：打印现场并杀死该进程，而不是让内核 panic
+            print_trapframe(tf);
+            current->flags |= PF_EXITING;
+        }
+        break;
+    }
+}
 
 
 static inline void trap_dispatch(struct trapframe *tf)
