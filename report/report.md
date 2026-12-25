@@ -1,8 +1,39 @@
 # Lab 6 实验报告
 
-> **实验名称：** Lab 6 —— 调度器框架与调度算法（Round-Robin / Stride / Challenge1）
-> **小组成员：** 2413541 赖鸿毅（A）、2412386 唐港（B）、2412440 王朝阳（C）
+## 实验基本信息
+
+| 项目 | 内容 |
+|------|------|
+| **实验名称** | Lab 6: 调度器框架与 Round-Robin / Stride 调度算法 |
+| **小组成员** | 2413541-赖鸿毅、2412386-唐港、2412440-王朝阳 |
+| **完成日期** | 2026-12-25 |
+
 > **提交内容：** `code/` 源码、`report/report.md`、`report/screenshots/` 实机截图
+
+### 小组分工
+
+**练习如何分工？**
+
+| 成员 | 负责的练习/模块 |
+|------|----------------|
+| 2413541-赖鸿毅 | 前序 lab4/lab5 进程管理回填（`kern/process/proc.c`）；模块一任务一 `alloc_proc`（Lab 6 六个调度字段初始化）；理解题 Q3/Q4/Q5 |
+| 2412386-唐港 | 前序 lab2/lab4/lab5 内存管理回填（`default_pmm.c`、`pmm.c`、`vmm.c`）；模块三 Stride Scheduling 调度类；理解题 Q6 |
+| 2412440-王朝阳 | 前序 lab3/lab4/lab5 陷入返回、系统调用、上下文切换回填（含 `trapentry.S`）；模块一任务二 `interrupt_handler`；模块二 Round Robin；Challenge1（FIFO/SJF）；调度类切换；`make grade` 与截图 |
+
+**实验报告如何分工？**
+
+- 2413541-赖鸿毅：三、整体逻辑与实现顺序；四、模块一 1-1 与 Q3–Q5；六.3 AI 协作经验（A 段）
+- 2412386-唐港：四、模块三 Stride（含提问 1/2 与比例证明）、Q6、4.6 内存回填；六.1/6.2 知识点对照
+- 2412440-王朝阳：封面与分工表；一、实验目的；二、实验环境汇总；四、模块一 1-2 / 模块二 RR / Challenge1；五、测试与验证；六.3 汇总；统稿
+
+---
+
+## 一、实验目的
+
+1. 理解 ucore 的调度器框架：`struct sched_class`（五个函数指针）+ `struct run_queue` 如何把「通用调度流程」与「具体调度策略」分开，以及 `sched_init()` 如何完成绑定。
+2. 掌握进程控制块与调度框架的衔接：`alloc_proc()` 中 `rq / run_link / time_slice / lab6_run_pool / lab6_stride / lab6_priority` 六个字段为什么要初始化，时钟中断如何通过 `sched_class_proc_tick(current)` 把节拍交给调度类。
+3. 在框架下实现 Round Robin（时间片轮转，观察进程交替运行）与 Stride Scheduling（优先级按比例换 CPU 时间，理解 `BIG_STRIDE` 与溢出比较、斜堆优先队列），并通过改一行 `sched_init()` 完成算法切换。
+4. 用 AI 辅助补回 lab2/lab3/lab4/lab5 的前序代码，掌握「设计提示词 → 生成 → 编译/运行验证 → 定位并修复」的完整迭代方法。
 
 ---
 
